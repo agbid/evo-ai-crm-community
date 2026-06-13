@@ -46,6 +46,19 @@ class AgentBotListener < BaseListener
     # Skip moderation for outgoing messages (messages sent by the bot/page)
     return unless message.incoming?
 
+    # Skip the AI agent for the message that triggered this conversation when a
+    # `conversation_created` automation already sent an automated welcome message
+    # (flagged via conversation.additional_attributes['skip_ai_agent_once']).
+    # The flag is consumed here so it only affects this one message.
+    if conversation.additional_attributes&.dig('skip_ai_agent_once')
+      conversation.update_column(
+        :additional_attributes,
+        conversation.additional_attributes.except('skip_ai_agent_once')
+      )
+      Rails.logger.info "[AgentBot Listener] Skipping - automated welcome message already sent for this conversation (conversation_id: #{conversation.id})"
+      return
+    end
+
     # Reset inactivity actions when customer responds
     reset_inactivity_actions(conversation)
 

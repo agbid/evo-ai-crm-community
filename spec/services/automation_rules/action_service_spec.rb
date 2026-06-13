@@ -109,4 +109,55 @@ RSpec.describe AutomationRules::ActionService do
       expect(items.first.id).to eq(original_item_id)
     end
   end
+
+  # Avoids a duplicate greeting: a `conversation_created` welcome message can flag
+  # the conversation so AgentBotListener skips the AI agent for the message that
+  # triggered this conversation.
+  describe '#send_message (skip_ai_agent_once flag)' do
+    def build_send_message_rule(event_name, action_params)
+      rule = AutomationRule.new(
+        name: "rule-#{SecureRandom.hex(4)}",
+        event_name: event_name,
+        active: true,
+        mode: 'simple',
+        conditions: [],
+        actions: [{ 'action_name' => 'send_message', 'action_params' => action_params }]
+      )
+      rule.save!(validate: false)
+      rule
+    end
+
+    context 'when event_name is conversation_created and action_params[1] is true' do
+      it 'sends the message and flags the conversation to skip the next AI agent response' do
+        rule = build_send_message_rule('conversation_created', ['Olá, bem-vindo!', true])
+        described_class.new(rule, nil, conversation).perform
+
+        conversation.reload
+        expect(conversation.messages.last.content).to eq('Olá, bem-vindo!')
+        expect(conversation.additional_attributes['skip_ai_agent_once']).to be true
+      end
+    end
+
+    context 'when action_params[1] is absent (existing automations, backward compatible)' do
+      it 'sends the message without setting the skip flag' do
+        rule = build_send_message_rule('conversation_created', ['Olá, bem-vindo!'])
+        described_class.new(rule, nil, conversation).perform
+
+        conversation.reload
+        expect(conversation.messages.last.content).to eq('Olá, bem-vindo!')
+        expect(conversation.additional_attributes['skip_ai_agent_once']).to be_nil
+      end
+    end
+
+    context 'when event_name is not conversation_created, even with action_params[1] true' do
+      it 'sends the message without setting the skip flag' do
+        rule = build_send_message_rule('conversation_updated', ['Atualização!', true])
+        described_class.new(rule, nil, conversation).perform
+
+        conversation.reload
+        expect(conversation.messages.last.content).to eq('Atualização!')
+        expect(conversation.additional_attributes['skip_ai_agent_once']).to be_nil
+      end
+    end
+  end
 end

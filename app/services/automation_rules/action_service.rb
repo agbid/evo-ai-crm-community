@@ -76,6 +76,8 @@ class AutomationRules::ActionService < ActionService
 
     params = { content: message[0], private: false, content_attributes: { automation_rule_id: @rule.id } }
     Messages::MessageBuilder.new(nil, @conversation, params).perform
+
+    skip_agent_for_trigger_message?(message)
   end
 
   def send_email_to_team(params)
@@ -84,5 +86,19 @@ class AutomationRules::ActionService < ActionService
     teams.each do |team|
       TeamNotifications::AutomationNotificationMailer.conversation_creation(@conversation, team, params[0][:message])&.deliver_now
     end
+  end
+
+  # When a `conversation_created` rule sends an automated welcome message,
+  # action_params[1] = true lets it flag the conversation so AgentBotListener
+  # skips the AI agent response for the message that triggered this
+  # conversation (avoids a duplicate greeting from the bot right after).
+  def skip_agent_for_trigger_message?(message)
+    return unless message[1] == true
+    return unless @rule.event_name == 'conversation_created'
+
+    @conversation.update_column(
+      :additional_attributes,
+      @conversation.additional_attributes.merge('skip_ai_agent_once' => true)
+    )
   end
 end
