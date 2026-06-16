@@ -152,6 +152,11 @@ class Api::V1::ScheduledActionsController < Api::V1::BaseController
     # Filter by conversation
     actions = actions.for_conversation(params[:conversation_id]) if params[:conversation_id].present?
 
+    # Filter by google_event_id stored in payload (for meeting reminder lookups)
+    if params[:google_event_id].present?
+      actions = actions.where("payload->>'google_event_id' = ?", params[:google_event_id])
+    end
+
     # Filter by date range
     if params[:scheduled_from].present?
       actions = actions.where('scheduled_for >= ?', params[:scheduled_from])

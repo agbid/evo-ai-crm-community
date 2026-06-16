@@ -14,11 +14,11 @@ class ScheduledActionPolicy < ApplicationPolicy
   end
 
   def update?
-    @user.administrator? || @user.agent?
+    service_authenticated? || @user&.administrator? || @user&.agent?
   end
 
   def destroy?
-    @user.administrator? || @user.agent?
+    service_authenticated? || @user&.administrator? || @user&.agent?
   end
 end
 

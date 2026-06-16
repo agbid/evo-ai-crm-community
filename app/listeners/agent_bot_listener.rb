@@ -46,16 +46,36 @@ class AgentBotListener < BaseListener
     # Skip moderation for outgoing messages (messages sent by the bot/page)
     return unless message.incoming?
 
-    # Skip the AI agent for the message that triggered this conversation when a
-    # `conversation_created` automation already sent an automated welcome message
-    # (flagged via conversation.additional_attributes['skip_ai_agent_once']).
-    # The flag is consumed here so it only affects this one message.
+    # Skip the AI agent for the first message of a brand-new conversation when a
+    # `conversation_created` automation is configured to send a welcome message and
+    # suppress the bot greeting (action_params[1] == true).
+    #
+    # We check automation rules synchronously here instead of relying on the
+    # `skip_ai_agent_once` flag set by ActionService, because both the
+    # `conversation.created` EventDispatcherJob (which sets the flag) and the
+    # `message.created` EventDispatcherJob (which calls this listener) run
+    # concurrently in the Sidekiq critical queue, causing a race condition where
+    # this code reads the flag before the automation has had a chance to set it.
+    if skip_for_conversation_created_automation?(conversation)
+      # Consume legacy flag if it was already set (race condition won by the flag path)
+      if conversation.additional_attributes&.dig('skip_ai_agent_once')
+        conversation.update_column(
+          :additional_attributes,
+          conversation.additional_attributes.except('skip_ai_agent_once')
+        )
+      end
+      Rails.logger.info "[AgentBot Listener] Skipping - conversation_created automation with skip_agent=true applies to this new conversation (conversation_id: #{conversation.id})"
+      return
+    end
+
+    # Legacy flag path: consumed for conversations where the automation has already
+    # run and set the flag (e.g. replay or non-race scenario)
     if conversation.additional_attributes&.dig('skip_ai_agent_once')
       conversation.update_column(
         :additional_attributes,
         conversation.additional_attributes.except('skip_ai_agent_once')
       )
-      Rails.logger.info "[AgentBot Listener] Skipping - automated welcome message already sent for this conversation (conversation_id: #{conversation.id})"
+      Rails.logger.info "[AgentBot Listener] Skipping - skip_ai_agent_once flag consumed for conversation (conversation_id: #{conversation.id})"
       return
     end
 
@@ -565,5 +585,39 @@ class AgentBotListener < BaseListener
   rescue StandardError => e
     Rails.logger.error "[AgentBot Listener] Error resetting inactivity actions: #{e.message}"
     # Don't propagate error - this shouldn't block message processing
+  end
+
+  # Deterministic check (race-condition-free) for whether the bot should be skipped
+  # on the originating message of a brand-new conversation.
+  #
+  # The flag-based approach (skip_ai_agent_once) is racy because the EventDispatcherJob
+  # for conversation.created (which sets the flag via AutomationRule) and the
+  # EventDispatcherJob for message.created (which calls this listener) both run in
+  # Sidekiq's critical queue concurrently. This method inspects the automation rules
+  # directly instead, so it is always correct regardless of job execution order.
+  def skip_for_conversation_created_automation?(conversation)
+    # Only the originating message of a new conversation can be suppressed.
+    # Reload incoming count from DB to get the freshest value.
+    return false unless conversation.messages.incoming.count <= 1
+    return false if conversation.created_at < 30.seconds.ago
+
+    conversation.account.automation_rules
+                .where(event_name: 'conversation_created', active: true)
+                .any? do |rule|
+      # Quick inbox-level condition check without running the full filter service
+      inbox_conditions = rule.conditions.select { |c| c['attribute_key'] == 'inbox_id' }
+      if inbox_conditions.any?
+        inbox_ids = inbox_conditions.flat_map { |c| Array(c['values']).map(&:to_s) }
+        next false unless inbox_ids.include?(conversation.inbox_id.to_s)
+      end
+
+      rule.actions.any? do |action|
+        action['action_name'] == 'send_message' &&
+          Array(action['action_params'])[1] == true
+      end
+    end
+  rescue StandardError => e
+    Rails.logger.error "[AgentBot Listener] Error in skip_for_conversation_created_automation?: #{e.message}"
+    false
   end
 end
