@@ -25,7 +25,7 @@ class InactivityActionExecution < ApplicationRecord
   belongs_to :agent_bot
 
   validates :action_index, presence: true, uniqueness: { scope: :conversation_id }
-  validates :action_type, inclusion: { in: %w[interact finalize] }
+  validates :action_type, inclusion: { in: %w[interact finalize skipped] }
   validates :executed_at, presence: true
 
   scope :for_conversation, ->(conversation_id) { where(conversation_id: conversation_id) }

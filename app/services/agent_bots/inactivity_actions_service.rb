@@ -54,12 +54,15 @@ class AgentBots::InactivityActionsService
       return false
     end
 
-    # Opcionalmente, só processar se não tem agente humano assignado
-    # Comente/descomente conforme necessário
-    # if @conversation.assignee_id.present?
-    #   Rails.logger.debug "[InactivityActions] Skipping - human agent assigned"
-    #   return false
-    # end
+    # Proteção contra race condition: evita disparar ações de inatividade logo após o cliente
+    # responder. O WhatsappEventsJob reseta os índices (reset_inactivity_actions) mas jobs de
+    # inatividade já enfileirados podem rodar antes da mensagem ser salva no banco, causando
+    # burst inesperado. A janela de 2 min garante que o job seguinte já encontra a mensagem salva.
+    last_incoming = @conversation.messages.incoming.order(created_at: :desc).first
+    if last_incoming && last_incoming.created_at > 2.minutes.ago
+      Rails.logger.info "[InactivityActions] Skipping - incoming message within last 2 minutes (#{last_incoming.created_at})"
+      return false
+    end
 
     true
   end
@@ -81,27 +84,50 @@ class AgentBots::InactivityActionsService
   end
 
   def find_action_to_execute(actions, time_inactive_minutes)
-    # Pega o último índice de ação executada
     last_executed_index = InactivityActionExecution.last_action_index_for(@conversation.id)
 
     Rails.logger.info "[InactivityActions] Last executed action index: #{last_executed_index}"
 
-    # Procura a PRÓXIMA ação que deve ser executada (não todas de uma vez)
+    # Cada ação é válida dentro de uma "janela": do seu threshold até o threshold da próxima.
+    # Se o tempo de inatividade já passou do threshold da próxima ação, esta expirou —
+    # registra como skipped e segue para encontrar a que ainda está na janela.
+    # Isso evita burst de mensagens e garante que só a mensagem contextualmente correta seja enviada.
     actions.each_with_index do |action, index|
-      action_time = action['minutes'].to_i
-
-      # Pula ações já executadas
       next if index <= last_executed_index
 
-      # Se o tempo de inatividade já passou do tempo da ação
-      if time_inactive_minutes >= action_time
-        Rails.logger.info "[InactivityActions] Found action to execute: index #{index}, type: #{action['action']}, time: #{action_time} min"
-        return { config: action, index: index }
+      action_time = action['minutes'].to_i
+      next unless time_inactive_minutes >= action_time
+
+      next_action = actions[index + 1]
+      if next_action && time_inactive_minutes >= next_action['minutes'].to_i
+        Rails.logger.info "[InactivityActions] Action #{index} (#{action_time}min) expired — time_inactive=#{time_inactive_minutes} >= next threshold=#{next_action['minutes']}min, marking skipped"
+        record_skipped(action, index)
+        next
       end
+
+      Rails.logger.info "[InactivityActions] Found action to execute: index #{index}, type: #{action['action']}, time: #{action_time} min"
+      return { config: action, index: index }
     end
 
     Rails.logger.debug "[InactivityActions] No action to execute at this time"
     nil
+  end
+
+  def record_skipped(action_config, action_index)
+    return if InactivityActionExecution.action_executed?(@conversation.id, action_index)
+
+    InactivityActionExecution.create!(
+      conversation_id: @conversation.id,
+      agent_bot_id: @agent_bot.id,
+      action_index: action_index,
+      action_type: 'skipped',
+      action_config: action_config,
+      message_sent: nil,
+      executed_at: Time.current
+    )
+    Rails.logger.info "[InactivityActions] Skipped action #{action_index} recorded"
+  rescue StandardError => e
+    Rails.logger.error "[InactivityActions] Error recording skipped action: #{e.message}"
   end
 
   def execute_action(action_data)
